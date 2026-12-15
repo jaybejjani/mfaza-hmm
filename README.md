@@ -1,0 +1,25 @@
+# mfaza-hmm
+
+Daily models for Mfaza Investment, run on Jay's Windows PC by Claude scheduled tasks.
+Running locally means Yahoo Finance data comes from the PC's own connection
+(Yahoo blocks cloud servers with HTTP 429).
+
+| File | What it is |
+|---|---|
+| `rebound_engine.py` | Nasdaq pullback-rebound and cheap-vol call screen (the 7:47 ET task) |
+| `hmm_regime.py` | HMM risk-on / risk-off regime detector (to be added) |
+| `run_daily.ps1` | Windows runner: pulls the latest files from this repo, sets up a private Python environment, runs the job |
+| `requirements.txt` | Python packages for both jobs |
+
+## How a daily run works
+
+1. The scheduled task downloads `run_daily.ps1` from this repo into the run folder on the PC.
+2. `run_daily.ps1 -Job rebound` (or `-Job hmm`) pulls the latest script and `requirements.txt`,
+   creates `.venv` the first time, updates packages and runs the script.
+3. Results land in `out\` (rebound) or `out_hmm\` (hmm); `status\<job>.done` holds the exit code.
+
+Exit codes: `0` ok, `2` market data unavailable, `3` Python/setup problem, `4` script missing from GitHub.
+
+To change a model, push a new version here; the next daily run picks it up.
+
+Model output, not investment advice.
