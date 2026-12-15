@@ -8,7 +8,7 @@
 #
 # Results:
 #   rebound -> out\index.html, out\summary.txt, out\report.json   (price cache in data\)
-#   hmm     -> out_hmm\briefing.txt                               (needs FRED_API_KEY set on this PC)
+#   hmm     -> out_hmm\briefing.txt, result.json, page_data.json   (FRED_API_KEY optional)
 #   status\<job>.running while it runs; status\<job>.done when finished:
 #     line 1 = exit code, line 2 = message, line 3 = log file
 #   Exit codes: 0 ok | 2 market data unavailable | 3 Python/setup problem | 4 script missing from GitHub | other = script error
@@ -105,7 +105,7 @@ if ($Job -eq 'rebound') {
     New-Item -ItemType Directory -Force -Path $outDir | Out-Null
     $brief = Join-Path $outDir 'briefing.txt'
     Remove-Item $brief -ErrorAction SilentlyContinue
-    if (-not $env:FRED_API_KEY) { Log 'note: FRED_API_KEY is not set on this PC; the script will use its FORWARD_VIEWS fallback' }
+    if (-not $env:FRED_API_KEY) { Log 'note: FRED_API_KEY is not set on this PC; FRED is read through its public CSV download instead' }
     Log 'running hmm_regime.py'
     Push-Location $outDir
     & $venvPy (Join-Path $Root 'hmm_regime.py') 2>&1 | ForEach-Object {

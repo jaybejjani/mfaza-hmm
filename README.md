@@ -7,7 +7,7 @@ Running locally means Yahoo Finance data comes from the PC's own connection
 | File | What it is |
 |---|---|
 | `rebound_engine.py` | Nasdaq pullback-rebound and cheap-vol call screen (the 7:47 ET task) |
-| `hmm_regime.py` | HMM risk-on / risk-off regime detector (to be added) |
+| `hmm_regime.py` | HMM risk-on / risk-off regime detector: Python port of the Regime Signal Model page |
 | `run_daily.ps1` | Windows runner: pulls the latest files from this repo, sets up a private Python environment, runs the job |
 | `requirements.txt` | Python packages for both jobs |
 
@@ -17,6 +17,12 @@ Running locally means Yahoo Finance data comes from the PC's own connection
 2. `run_daily.ps1 -Job rebound` (or `-Job hmm`) pulls the latest script and `requirements.txt`,
    creates `.venv` the first time, updates packages and runs the script.
 3. Results land in `out\` (rebound) or `out_hmm\` (hmm); `status\<job>.done` holds the exit code.
+
+The hmm job writes `out_hmm\briefing.txt` (phone-sized text), `result.json` (this run's numbers),
+`page_data.json` (weekly and daily data in the page's own shapes) and keeps `last_run.json` for
+"change vs last run". Data come from Cboe and US Treasury daily files (the page's sources) and FRED;
+`FRED_API_KEY` is optional. Check it against a saved copy of the page with
+`python hmm_regime.py --check-page page.html`.
 
 Exit codes: `0` ok, `2` market data unavailable, `3` Python/setup problem, `4` script missing from GitHub.
 
