@@ -4,3 +4,4 @@ scipy
 pyarrow
 yfinance
 arch
+openpyxl

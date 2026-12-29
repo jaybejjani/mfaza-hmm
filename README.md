@@ -20,9 +20,19 @@ Running locally means Yahoo Finance data comes from the PC's own connection
 
 The hmm job writes `out_hmm\briefing.txt` (phone-sized text), `result.json` (this run's numbers),
 `page_data.json` (weekly and daily data in the page's own shapes) and keeps `last_run.json` for
-"change vs last run". Data come from Cboe and US Treasury daily files (the page's sources) and FRED;
+"change vs last run". Data come from Cboe and US Treasury daily files (the page's sources), FRED and
+FINRA margin statistics;
 `FRED_API_KEY` is optional. Check it against a saved copy of the page with
 `python hmm_regime.py --check-page page.html`.
+
+## Margin debt in the regime model (since 30 Dec 2026)
+
+The HMM's fifth weekly input is the **margin-debt rollover**: FINRA margin debt's year-on-year growth
+minus its highest YoY reading of the last 12 months, in points (0 = growth at its 12-month high,
+negative = rolling over). Each week uses the latest month already published; a month counts from the
+22nd of the following month (`MARGIN_PUB_DAY`), so the history has no look-ahead. Margin debt / M2
+(FRED `M2SL`) is shown on the page for context only. The check model is the earlier four-input model
+("Without margin debt"). If FINRA cannot be reached, the script falls back to the four-input model.
 
 Exit codes: `0` ok, `2` market data unavailable, `3` Python/setup problem, `4` script missing from GitHub.
 

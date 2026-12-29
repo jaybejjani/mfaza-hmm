@@ -7,19 +7,31 @@ Same model, same inputs, same fixed coefficients, so for the same data it gives 
 answer. Run daily on Jay's Windows PC by:  run_daily.ps1 -Job hmm
 
 MODEL
-  Each week (Mon-Fri, labelled by its Friday) is described by four numbers:
+  Each week (Mon-Fri, labelled by its Friday) is described by five numbers:
     1. S&P 500 weekly return  = 100 * log change of the weekly average close
     2. log of the weekly average VIX
     3. VIX curve              = weekly average of daily VIX / VIX3M (above 1 = inverted)
     4. real-yield jump        = change in the 10-year TIPS real yield since the prior week's
                                 last reading, in bp
+    5. margin-debt rollover   = year-on-year % growth of FINRA margin debt (debit balances in
+                                customers' securities margin accounts) minus its highest YoY
+                                reading of the last 12 months, in points (0 = growth at its
+                                12-month high; negative = growth rolling over, as in BofA's
+                                margin-debt chart). Uses the latest month published by that
+                                Friday: FINRA publishes in the third week of the next month, so a
+                                month's figure counts from the 22nd of the next month
+                                (MARGIN_PUB_DAY) - no look-ahead in the history.
+                                Added 30 Dec 2026 at Jay's request.
   A three-state Gaussian HMM (diagonal covariance, Baum-Welch, best of 10 random starts) is
   fitted to the standardised weekly history since Dec 2023. States are named by average VIX:
   Risk-on < Transition < Risk-off.
     official    = filtered probability for the last completed week
     provisional = adds the week in progress (average of its closes so far)
     exposure    = probability-weighted equity weight (100% / 60% / 20%)
-  A second model without real-yield jumps is fitted as a check.
+  A second model without margin debt (the four-input model used before 30 Dec 2026) is fitted
+  as a check. If the margin-debt data cannot be downloaded, the four-input model is the main
+  model and the check drops real-yield jumps, as before.
+  Margin debt / M2 (FRED M2SL) is shown for context but is not a model input.
   Three-month outlook: probabilities carried 13 weeks through the fitted transition matrix,
   tilted when the rates-shock flag is on; drawdown odds use fixed per-regime rates.
 
@@ -27,6 +39,8 @@ DATA (free; no key needed)
   S&P 500, VIX, VIX3M, VIX9D   Cboe daily index files (as the page uses); FRED as backup
   2y, 10y, 10y real yields    US Treasury daily par yield curves; FRED as backup
   Broad dollar, HY OAS, EFFR   FRED (DTWEXBGS, BAMLH0A0HYM2, DFF)
+  Margin debt                 FINRA margin statistics (Excel file + the table on its web page)
+  M2 money stock              FRED (M2SL), for the margin debt / M2 ratio only
   SPY options, futures, Brent, gold   Yahoo Finance via yfinance (optional extras)
   FRED_API_KEY (optional): if set, FRED is read through its API, otherwise through FRED's
   public CSV download.
@@ -36,7 +50,7 @@ OUTPUT
   stderr   progress log
   files written to --out (default: the current folder):
     result.json     this run's numbers, in the page's LAST_RUN shape, plus detail
-    page_data.json  FRED / DAILY / MACRO / HY in the page's own data shapes
+    page_data.json  FRED / DAILY / MACRO / HY / MARGIN in the page's own data shapes
     last_run.json   state used for "change vs last run" next time
 
 EXIT CODES  0 ok | 2 market data unavailable (no S&P 500 or VIX closes) | 1 other error
@@ -53,6 +67,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import html as htmllib
 import io
 import json
 import math
@@ -89,7 +104,13 @@ OUTLOOK_MODEL = {
         "VIX above 25 with an inverted curve; the drawdown extends.",
     ],
 }
-MODEL_LABEL = "S&P return + VIX + VIX curve + real-yield jumps"
+MODEL_LABEL = "S&P return + VIX + VIX curve + real-yield jumps + margin-debt rollover"
+MODEL_LABEL_NO_MG = "S&P return + VIX + VIX curve + real-yield jumps"
+# Margin debt (FINRA). A month's figure counts from this day of the following month.
+FINRA_PAGE = "https://www.finra.org/rules-guidance/key-topics/margin-accounts/margin-statistics"
+FINRA_XLSX = "https://www.finra.org/sites/default/files/2021-03/margin-statistics.xlsx"
+MARGIN_PUB_DAY = 22
+MARGIN_SINCE = "1997-01"
 
 # =============================================================================================
 # FORWARD VIEWS - your three-month views, printed under the outlook. Edit freely.
@@ -210,6 +231,20 @@ def http_get(url: str, timeout: int = 45, tries: int = 3) -> str:
     raise DataError(f"{url.split('?')[0]}: {err}")
 
 
+def http_get_bytes(url: str, timeout: int = 45, tries: int = 3) -> bytes:
+    err = None
+    for i in range(tries):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "*/*"})
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.read()
+        except Exception as e:
+            err = e
+            if i < tries - 1:
+                time.sleep(2 * (i + 1))
+    raise DataError(f"{url.split('?')[0]}: {err}")
+
+
 def _to_float(v):
     try:
         v = str(v).strip()
@@ -295,6 +330,114 @@ def fetch_fred(series_id: str, start: str) -> pd.Series:
     return s
 
 
+_MON = {m: i + 1 for i, m in enumerate(["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"])}
+
+
+def fetch_finra_margin() -> dict:
+    """FINRA monthly debit balances in customers' securities margin accounts, $ millions, keyed 'YYYY-MM'.
+    History from FINRA's Excel file; the table on FINRA's page (latest ~13 months) wins on the months it shows."""
+    vals, errs, page = {}, [], None
+    try:
+        page = http_get(FINRA_PAGE)
+    except DataError as e:
+        errs.append(str(e))
+    urls = [FINRA_XLSX]
+    if page:
+        for h in re.findall(r'href="([^"]*margin-statistics[^"]*\.xlsx)"', page, flags=re.I):
+            u = urllib.parse.urljoin(FINRA_PAGE, htmllib.unescape(h))
+            if u not in urls:
+                urls.insert(0, u)
+    for u in urls:
+        try:
+            x = pd.read_excel(io.BytesIO(http_get_bytes(u)), header=0)
+            got = {}
+            for ym, v in zip(x.iloc[:, 0], x.iloc[:, 1]):
+                mm = re.match(r"(\d{4})-(\d{2})", str(ym).strip())
+                fv = _to_float(v)
+                if mm and fv:
+                    got[f"{mm.group(1)}-{mm.group(2)}"] = fv
+            if got:
+                vals.update(got)
+                log(f"Margin debt: FINRA Excel ok, {len(got)} months, last {max(got)}")
+                break
+        except Exception as e:
+            errs.append(f"{u}: {e}")
+    n_page = 0
+    if page:
+        text = htmllib.unescape(re.sub(r"<[^>]+>", " ", page))
+        for mon, yy, v in re.findall(r"\b(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)-(\d\d)\s+([\d,]{7,})", text):
+            fv = _to_float(v.replace(",", ""))
+            if fv:
+                vals[f"{2000 + int(yy)}-{_MON[mon]:02d}"] = fv
+                n_page += 1
+        if n_page:
+            log(f"Margin debt: FINRA page table ok, {n_page} months")
+    if not vals:
+        raise DataError("FINRA margin statistics: " + "; ".join(errs)[:300])
+    return dict(sorted(vals.items()))
+
+
+def ym_add(ym: str, k: int) -> str:
+    y, m = int(ym[:4]), int(ym[5:7]) - 1 + k
+    return f"{y + m // 12}-{m % 12 + 1:02d}"
+
+
+def margin_pub_date(ym: str) -> date:
+    """The day a month's FINRA figure counts as known (MARGIN_PUB_DAY of the following month)."""
+    n = ym_add(ym, 1)
+    return date(int(n[:4]), int(n[5:7]), MARGIN_PUB_DAY)
+
+
+def margin_yoy(md: dict, ym: str):
+    a, b = md.get(ym), md.get(ym_add(ym, -12))
+    return 100.0 * (a / b - 1.0) if (a and b) else None
+
+
+def margin_roll(md: dict, ym: str):
+    """Model input: YoY growth minus the highest YoY of the last 12 months (this one included), in points."""
+    y = margin_yoy(md, ym)
+    if y is None:
+        return None
+    w = [v for v in (margin_yoy(md, ym_add(ym, -k)) for k in range(12)) if v is not None]
+    return y - max(w)
+
+
+def margin_asof(md: dict, d: date):
+    """(month, rollover in points) of the latest month published by date d, or (None, None)."""
+    for ym in sorted(md, reverse=True):
+        if margin_pub_date(ym) <= d:
+            v = margin_roll(md, ym)
+            return (ym, _r(v, 1)) if v is not None else (None, None)
+    return None, None
+
+
+def load_margin(today: date, spx_full: pd.Series | None) -> dict | None:
+    """Margin debt, M2 and month-end S&P 500 since MARGIN_SINCE, as known on `today`."""
+    try:
+        md_all = fetch_finra_margin()
+    except DataError as e:
+        log(f"Margin debt unavailable ({e}); the four-input model will be used")
+        return None
+    md = {k: v for k, v in md_all.items() if margin_pub_date(k) <= today}
+    m2 = {}
+    try:
+        s = fetch_fred("M2SL", "1996-01-01")
+        for d, v in s.items():
+            ym = f"{d.year}-{d.month:02d}"
+            if margin_pub_date(ym) + timedelta(days=6) <= today:     # H.6 comes out around the 4th Tuesday
+                m2[ym] = float(v)
+        log(f"M2: FRED ok, last {max(m2) if m2 else 'none'}")
+    except DataError as e:
+        log(f"M2 unavailable ({e}); margin debt / M2 not shown")
+    spx_m = {}
+    if spx_full is not None and not spx_full.empty:
+        s = spx_full[spx_full.index <= pd.Timestamp(today)]
+        for ts_, v in s.groupby([s.index.year, s.index.month]).last().items():
+            spx_m[f"{ts_[0]}-{ts_[1]:02d}"] = float(v)
+    months = [k for k in md if k >= MARGIN_SINCE]
+    return {"md": md, "m2": m2, "spx_m": spx_m, "months": months}
+
+
 CUTOFF = [None]   # with --asof, data after that date is ignored
 
 
@@ -368,6 +511,7 @@ def load_daily(start: str, today: date) -> pd.DataFrame:
                           for n, s in (("usd", usd), ("hy", hy), ("dff", dff), ("y2", y2), ("y10", y10), ("rr", rr))}
     df.attrs["usd_series"] = usd
     df.attrs["hy_series"] = hy
+    df.attrs["margin"] = load_margin(today, spx)
     return df
 
 
@@ -397,7 +541,11 @@ def build_page_data(df: pd.DataFrame, start: str, today: date) -> dict:
     def nn(series):
         return [None if pd.isna(v) else float(v) for v in series]
 
+    MG = df.attrs.get("margin")
+    md = MG["md"] if MG else {}
     F = {"d": [], "spx": [], "vix": [], "cv": [], "ts": [], "rj": []}
+    if MG:
+        F["mg"] = []
     MAC = {"d": [], "y2": [], "y10": [], "real10": [], "usd": []}
     HYW = {"d": [], "oas": []}
     notes = []
@@ -424,6 +572,8 @@ def build_page_data(df: pd.DataFrame, start: str, today: date) -> dict:
             F["cv"].append(_r(cv, 3) if cv is not None else (F["cv"][-1] if F["cv"] else None))
             F["ts"].append(ts)
             F["rj"].append(rj)
+            if MG:
+                F["mg"].append(margin_asof(md, w)[1])
             MAC["d"].append(w.isoformat())
             for k, col in (("y2", "y2"), ("y10", "y10"), ("real10", "rr"), ("usd", "usd")):
                 MAC[k].append(_r(mean_nn(nn(g[col])), 4 if k == "usd" else 3))
@@ -456,6 +606,22 @@ def build_page_data(df: pd.DataFrame, start: str, today: date) -> dict:
             D["d"].append(ts_.date().isoformat())
             D["spx"].append(_r(r["spx"], 2)); D["vix"].append(_r(r["vix"], 2))
             D["ts"].append(_r(r["ts_d"], 3)); D["vix9d"].append(_r(r["vix9d"], 2)); D["rr"].append(_r(r["rr"], 2))
+    if MG:   # margin-debt rollover known at the latest close (used for the week in progress)
+        ref = date.fromisoformat(D["d"][-1]) if D["d"] else date.fromisoformat(prev["d"])
+        D["mgm"], D["mg"] = margin_asof(md, ref)
+
+    MARGIN = None
+    if MG and MG["months"]:
+        ms = MG["months"]
+        MARGIN = {"src": "FINRA margin statistics (debit balances in customers' securities margin accounts); "
+                         "M2 = FRED M2SL; S&P 500 = month-end close (Cboe)",
+                  "pubDay": MARGIN_PUB_DAY,
+                  "m": ms,
+                  "md": [_r(md[k] / 1000.0, 1) for k in ms],
+                  "yoy": [_r(margin_yoy(md, k), 1) for k in ms],
+                  "roll": [_r(margin_roll(md, k), 1) for k in ms],
+                  "ratio": [_r(100.0 * md[k] / 1000.0 / MG["m2"][k], 3) if MG["m2"].get(k) else None for k in ms],
+                  "spx": [_r(MG["spx_m"].get(k), 2) for k in ms]}
 
     latest = df.attrs.get("latest", {})
     pick = lambda k: latest.get(k)[1] if latest.get(k) else None
@@ -470,14 +636,14 @@ def build_page_data(df: pd.DataFrame, start: str, today: date) -> dict:
              "vix_close": float(df["vix"].iloc[-1]), "vix_prev": float(df["vix"].iloc[-2]),
              "vix3m_close": last_nn(nn(df["vix3m"])), "vix9d_close": last_nn(nn(df["vix9d"])),
              "ts_close": last_nn(nn(df["ts_d"]))}
-    return {"FRED": F, "DAILY": D, "MACRO": MAC, "HY": HYW, "extra": extra}
+    return {"FRED": F, "DAILY": D, "MACRO": MAC, "HY": HYW, "MARGIN": MARGIN, "extra": extra}
 
 
 def page_data_from_html(path: str) -> dict:
     """Read the data constants embedded in a saved copy of the Regime Signal Model page."""
     s = open(path, encoding="utf-8").read()
     out = {}
-    for name in ("FRED", "DAILY", "MACRO", "HY", "LAST_RUN", "VIX_ALERT", "OUTLOOK_MODEL"):
+    for name in ("FRED", "DAILY", "MACRO", "HY", "MARGIN", "LAST_RUN", "VIX_ALERT", "OUTLOOK_MODEL"):
         m = re.search(r"const " + name + r"\s*=\s*(.*?);\s*\n", s)
         if m and m.group(1).strip() != "null":
             out[name] = json.loads(m.group(1))
@@ -560,17 +726,25 @@ def fit(Z, K, seed):
     return m, ll, it
 
 
-def features(F, use_rj):
+def margin_usable(F) -> bool:
+    """Margin debt enters the model only when every week has a value (same rule as the page)."""
+    mg = F.get("mg")
+    return isinstance(mg, list) and len(mg) == len(F["d"]) and all(v is not None for v in mg)
+
+
+def features(F, use_rj, use_mg=False):
     X = []
     for t in range(1, len(F["d"])):
         r = [100 * math.log(F["spx"][t] / F["spx"][t - 1]), math.log(F["vix"][t]), F["ts"][t]]
         if use_rj:
             r.append(F["rj"][t])
+        if use_mg:
+            r.append(F["mg"][t])
         X.append(r)
     return np.array(X, dtype=float)
 
 
-def provisional_obs(F, D, use_rj):
+def provisional_obs(F, D, use_rj, use_mg=False):
     if not D["d"]:
         return None
     s, v = mean_nn(D["spx"]), mean_nn(D["vix"])
@@ -579,10 +753,13 @@ def provisional_obs(F, D, use_rj):
         ts = F["ts"][-1]
     lr = last_nn(D["rr"])
     rj = js_round((lr - D["prev"]["rr"]) * 100) if (lr is not None and D["prev"].get("rr") is not None) else 0
+    mg = D.get("mg") if D.get("mg") is not None else (F["mg"][-1] if use_mg else None)
     x = [100 * math.log(s / F["spx"][-1]), math.log(v), ts]
     if use_rj:
         x.append(rj)
-    return {"x": x, "rj": rj, "days": len(D["d"]), "spx": s, "vix": v, "ts": ts}
+    if use_mg:
+        x.append(mg)
+    return {"x": x, "rj": rj, "mg": mg, "days": len(D["d"]), "spx": s, "vix": v, "ts": ts}
 
 
 def posterior(official, m, z):
@@ -592,8 +769,8 @@ def posterior(official, m, z):
     return u / u.sum()
 
 
-def run_model(F, D, use_rj):
-    X = features(F, use_rj)
+def run_model(F, D, use_rj, use_mg=False):
+    X = features(F, use_rj, use_mg)
     mu, sd = X.mean(0), np.sqrt(((X - X.mean(0)) ** 2).mean(0))
     Z = (X - mu) / sd
     best = None
@@ -606,13 +783,13 @@ def run_model(F, D, use_rj):
     m = {"pi": bm["pi"][order], "A": bm["A"][np.ix_(order, order)], "mu": bm["mu"][order], "va": bm["va"][order]}
     al, _, _, _ = forward(Z, m)
     official = al[-1]
-    po = provisional_obs(F, D, use_rj)
+    po = provisional_obs(F, D, use_rj, use_mg)
     prov = None
     if po:
         z = (np.array(po["x"]) - mu) / sd
         prov = dict(po, p=posterior(official, m, z))
     return {"m": m, "official": official, "prov": prov, "filt": al, "ll": bll, "it": bit,
-            "n": len(Z), "mu": mu, "sd": sd}
+            "n": len(Z), "mu": mu, "sd": sd, "use_rj": use_rj, "use_mg": use_mg}
 
 
 def expo(p):
@@ -632,12 +809,14 @@ def flip_line(full, F, D):
     if po:
         x0, who = list(po["x"]), "this week's"
     else:  # no closes yet this week: next week starting from last week's levels, flat S&P
-        x0 = [0.0, math.log(F["vix"][-1]), F["ts"][-1]] + ([0] if len(mu) == 4 else [])
+        x0 = ([0.0, math.log(F["vix"][-1]), F["ts"][-1]] + ([0] if full["use_rj"] else [])
+              + ([D.get("mg") if D.get("mg") is not None else F["mg"][-1]] if full["use_mg"] else []))
         who = "this week's"
     v_now = math.exp(x0[1])
     v3m = v_now / x0[2] if x0[2] else None
     if not v3m:
         return ""
+    held = "S&P, real yield and margin debt held" if full["use_mg"] else "S&P and real yield held"
 
     def regime_at(v):
         x = list(x0)
@@ -658,16 +837,43 @@ def flip_line(full, F, D):
         out.append(f"{NAMES[labels[i]]} if it averages above {grid[i]:.1f}")
     if not out:
         return f"What would flip it: nothing in VIX alone - stays {NAMES[cur]} for a week-average VIX from 9 to 80."
-    return f"What would flip it: {'; '.join(out)} (VIX3M at {v3m:.1f}, S&P and real yield held)."
+    return f"What would flip it: {'; '.join(out)} (VIX3M at {v3m:.1f}, {held})."
+
+
+def margin_summary(MG, F, D) -> dict | None:
+    """Latest margin-debt numbers for the briefing (same logic as the page's margin line)."""
+    if not MG or not MG.get("m"):
+        return None
+    m, yoy, md, ratio = MG["m"], MG["yoy"], MG["md"], MG["ratio"]
+    i = max(k for k in range(len(m)) if yoy[k] is not None)
+    pk = max(v for v in yoy[max(0, i - 11):i + 1] if v is not None)
+    ri = [k for k in range(len(m)) if ratio[k] is not None]
+    out = {"month": m[i], "md": md[i], "yoy": yoy[i], "peak12": pk,
+           "input": D.get("mg") if D.get("mg") is not None else F["mg"][-1],
+           "input_month": D.get("mgm")}
+    if ri:
+        j = ri[-1]
+        r = max(ri, key=lambda k: ratio[k])
+        out.update({"ratio": ratio[j], "ratio_month": m[j], "record": ratio[r], "record_month": m[r]})
+    return out
 
 
 def evaluate(pd_: dict, last_run: dict | None) -> dict:
     """Everything the page shows, computed from the page-shaped data."""
     F, D, MAC = pd_["FRED"], pd_["DAILY"], pd_["MACRO"]
-    log("fitting full model (4 inputs, 10 starts)")
-    full = run_model(F, D, True)
-    log("fitting check model (no real-yield jumps)")
-    alt = run_model(F, D, False)
+    use_mg = margin_usable(F)
+    if use_mg:
+        log("fitting full model (5 inputs incl. margin-debt rollover, 10 starts)")
+        full = run_model(F, D, True, True)
+        log("fitting check model (without margin debt = the earlier 4-input model)")
+        alt = run_model(F, D, True, False)
+        alt_label = "Without margin debt"
+    else:
+        log("margin-debt input not available for every week; fitting the 4-input model")
+        full = run_model(F, D, True)
+        log("fitting check model (no real-yield jumps)")
+        alt = run_model(F, D, False)
+        alt_label = "Without real-yield jumps"
     off = full["official"]
     off_k = argmax(off)
     cur = full["prov"]["p"] if full["prov"] else off
@@ -701,7 +907,7 @@ def evaluate(pd_: dict, last_run: dict | None) -> dict:
 
     result = {
         "asof": D["d"][-1] if D["d"] else D["prev"]["d"],
-        "model": MODEL_LABEL,
+        "model": MODEL_LABEL if use_mg else MODEL_LABEL_NO_MG,
         "official": {"week": F["d"][-1], "regime": NAMES[off_k], "p": round(float(off[off_k]), 4),
                      "exposure": round(expo(off), 4)},
         "provisional": None,
@@ -716,9 +922,14 @@ def evaluate(pd_: dict, last_run: dict | None) -> dict:
     detail = {
         "probs_official": [round(float(v), 4) for v in off],
         "probs_provisional": [round(float(v), 4) for v in full["prov"]["p"]] if full["prov"] else None,
-        "prov_inputs": {k: full["prov"][k] for k in ("days", "spx", "vix", "ts", "rj")} if full["prov"] else None,
-        "alt": {"regime": NAMES[ak], "p": round(float(alt["official"][ak]), 4), "exposure": round(expo(alt["official"]), 4),
-                "agrees": ak == off_k, "ll": round(alt["ll"], 1)},
+        "prov_inputs": {k: full["prov"][k] for k in ("days", "spx", "vix", "ts", "rj", "mg")} if full["prov"] else None,
+        "alt": {"label": alt_label, "regime": NAMES[ak], "p": round(float(alt["official"][ak]), 4),
+                "exposure": round(expo(alt["official"]), 4), "agrees": ak == off_k, "ll": round(alt["ll"], 1),
+                "probs": [round(float(v), 4) for v in alt["official"]],
+                "provisional": ({"regime": NAMES[argmax(alt["prov"]["p"])], "p": round(float(max(alt["prov"]["p"])), 4),
+                                 "exposure": round(expo(alt["prov"]["p"]), 4)} if alt["prov"] else None)},
+        "use_mg": use_mg,
+        "margin": margin_summary(pd_.get("MARGIN"), F, D) if use_mg else None,
         "fit": {"weeks": full["n"], "ll": round(full["ll"], 1), "iterations": full["it"],
                 "regime_avg_vix": [round(math.exp(full["m"]["mu"][k][1] * full["sd"][1] + full["mu"][1]), 1) for k in range(3)],
                 "stay": [round(float(full["m"]["A"][k][k]), 4) for k in range(3)],
@@ -901,7 +1112,8 @@ def briefing(ev: dict, pd_: dict, extras: dict, today: date, page_mode: bool) ->
         P, pi = R["provisional"], X["prov_inputs"]
         L.append(f"Week to date ({P['days']} day{'s' if P['days'] > 1 else ''}): {P['regime']} {pct(P['p'])}, "
                  f"exposure {pct(P['exposure'])}. S&P avg {pi['spx']:,.0f}, VIX avg {pi['vix']:.1f}, "
-                 f"real yield {signed(pi['rj'], 0, ' bp')}")
+                 f"real yield {signed(pi['rj'], 0, ' bp')}"
+                 + (f", margin rollover {signed(pi['mg'], 1, ' pts')}" if X.get("use_mg") and pi.get("mg") is not None else ""))
     else:
         L.append("Week to date: no closes yet this week; the official reading stands.")
     V = X.get("vs_last")
@@ -922,8 +1134,19 @@ def briefing(ev: dict, pd_: dict, extras: dict, today: date, page_mode: bool) ->
             line += f" | ES fut {fl:,.0f} ({signed(fc, 2, '%')})"
         L.append(line)
     A = X["alt"]
-    L.append(f"Without real-yield jumps: {A['regime']} {pct(A['p'])}, exposure {pct(A['exposure'])} "
+    L.append(f"{A.get('label', 'Without real-yield jumps')}: {A['regime']} {pct(A['p'])}, exposure {pct(A['exposure'])} "
              f"({'agrees' if A['agrees'] else 'DISAGREES'})")
+    M = X.get("margin")
+    if M:
+        mon = lambda ym: datetime.strptime(ym, "%Y-%m").strftime("%b %Y")
+        line = (f"Margin debt (FINRA, {mon(M['month'])}): ${M['md']:,.0f}bn, {signed(M['yoy'], 1, '%')} YoY "
+                f"vs 12-mo peak {signed(M['peak12'], 1, '%')} = rollover {signed(M['input'], 1, ' pts')} (model input)")
+        if M.get("ratio") is not None:
+            line += (f"; margin debt / M2 {M['ratio']:.2f}% ({mon(M['ratio_month'])}; record {M['record']:.2f}%, "
+                     f"{mon(M['record_month'])})")
+        L.append(line)
+    elif X.get("use_mg") is False and pd_.get("MARGIN") is None:
+        L.append("Margin debt: FINRA data not available this run; four-input model used.")
     rr_now = X["shock"]["nowR"]
     rr_prev = D["prev"].get("rr")
     if rr_now is not None:
@@ -1050,6 +1273,7 @@ def main() -> int:
     if a.check_page:
         raw = page_data_from_html(a.check_page)
         pdata = {k: raw[k] for k in ("FRED", "DAILY", "MACRO", "HY")}
+        pdata["MARGIN"] = raw.get("MARGIN")
         last_run = raw.get("LAST_RUN")
     else:
         log(f"today (New York) {today}; history from {a.start}")
@@ -1098,6 +1322,7 @@ def main() -> int:
     with open(os.path.join(a.out, "result.json"), "w", encoding="utf-8") as f:
         json.dump(out, f, indent=1, default=float)
     page_out = {k: pdata[k] for k in ("FRED", "DAILY", "MACRO", "HY")}
+    page_out["MARGIN"] = pdata.get("MARGIN")
     page_out["LAST_RUN"] = ev["result"]
     with open(os.path.join(a.out, "page_data.json"), "w", encoding="utf-8") as f:
         json.dump(page_out, f, default=float)
