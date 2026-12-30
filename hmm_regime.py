@@ -23,7 +23,8 @@ MODEL
                                 (MARGIN_PUB_DAY) - no look-ahead in the history.
                                 Added 30 Dec 2026 at Jay's request.
   A three-state Gaussian HMM (diagonal covariance, Baum-Welch, best of 10 random starts) is
-  fitted to the standardised weekly history since Dec 2023. States are named by average VIX:
+  fitted to the standardised weekly history since Dec 2007 (changed from Dec 2023 on 30 Dec 2026
+  after a walk-forward test: fewer switches, smaller drawdowns). States are named by average VIX:
   Risk-on < Transition < Risk-off.
     official    = filtered probability for the last completed week
     provisional = adds the week in progress (average of its closes so far)
@@ -85,7 +86,7 @@ import pandas as pd
 # =============================================================================================
 # SETTINGS - fixed to match the page. Change them only if you mean to change the model.
 # =============================================================================================
-HISTORY_START = "2023-12-04"       # first week = week ending Fri 8 Dec 2023, as on the page
+HISTORY_START = "2007-12-03"       # first week = week ending Fri 7 Dec 2007 (VIX3M starts Dec 2007); full history since 30 Dec 2026
 N_STATES, N_STARTS, MAX_ITER, TOL, VAR_FLOOR = 3, 10, 400, 1e-7, 0.03
 NAMES = ["Risk-on", "Transition", "Risk-off"]
 VIX_ALERT = {"level": 25, "jumpPct": 20, "curve": 1.0}
